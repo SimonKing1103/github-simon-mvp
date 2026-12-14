@@ -15,7 +15,9 @@
 
 ```bash
 cd /Users/simon/wwzh/github-simon-mvp
-npm install --registry https://registry.npmjs.org
+# 若 Electron 二进制下载超时，可先导出镜像：
+# export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
+npm install
 npm run electron:dev
 ```
 
