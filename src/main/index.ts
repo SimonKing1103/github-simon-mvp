@@ -6,7 +6,7 @@ import {
   getServerSecret,
   setServerSecret
 } from './services/secrets'
-import { gitPull, runBuild } from './services/process'
+import { detectBuildCommand, gitPull, runBuild } from './services/process'
 import {
   execRemote,
   listRemoteDir,
@@ -108,15 +108,17 @@ function registerIpc(): void {
     return gitPull(mainWindow, localPath)
   })
 
+  ipcMain.handle('build:detectCommand', (_e, localPath: string) => {
+    return detectBuildCommand(localPath)
+  })
+
   ipcMain.handle(
     'build:run',
     async (
       _e,
       payload: {
         localPath: string
-        buildCommand: string
-        outputDir: string
-        envFile?: string
+        buildCommand?: string
       }
     ) => {
       return runBuild(mainWindow, payload)
@@ -124,8 +126,16 @@ function registerIpc(): void {
   )
 
   ipcMain.handle('ssh:test', async (_e, serverId: string) => {
-    const { server, secret } = findServer(serverId)
-    return testConnection(server, secret)
+    try {
+      const { server, secret } = findServer(serverId)
+      return await testConnection(server, secret)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      if (message === '服务器不存在') {
+        throw new Error('服务器配置未保存成功，请重新编辑并保存后再测试')
+      }
+      throw err instanceof Error ? err : new Error(message || '服务器连接失败')
+    }
   })
 
   ipcMain.handle(
@@ -163,6 +173,20 @@ function registerIpc(): void {
     }
   )
 }
+
+// 开发态下 stdout 可能已被关闭，IPC 报错时 console.warn 会触发未捕获的 EPIPE
+function ignoreBrokenPipe(stream: NodeJS.WriteStream | null | undefined): void {
+  stream?.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EPIPE' || err.code === 'ERR_STREAM_DESTROYED') return
+    throw err
+  })
+}
+ignoreBrokenPipe(process.stdout)
+ignoreBrokenPipe(process.stderr)
+process.on('uncaughtException', (err: NodeJS.ErrnoException) => {
+  if (err.code === 'EPIPE' || err.code === 'ERR_STREAM_DESTROYED') return
+  console.error(err)
+})
 
 app.whenReady().then(() => {
   registerIpc()

@@ -27,12 +27,12 @@ const api = {
 
   gitPull: (localPath: string): Promise<{ jobId: string; code: number }> =>
     ipcRenderer.invoke('git:pull', localPath),
+  detectBuildCommand: (localPath: string): Promise<string> =>
+    ipcRenderer.invoke('build:detectCommand', localPath),
   runBuild: (payload: {
     localPath: string
-    buildCommand: string
-    outputDir: string
-    envFile?: string
-  }): Promise<{ jobId: string; code: number; outputPath: string }> =>
+    buildCommand?: string
+  }): Promise<{ jobId: string; code: number; outputPath: string; buildCommand: string }> =>
     ipcRenderer.invoke('build:run', payload),
 
   sshTest: (serverId: string): Promise<string> =>

@@ -1,7 +1,6 @@
 <template>
   <div class="page">
     <h1 class="page-title">工作台</h1>
-    <p class="page-desc">拉取代码、按环境打包、选择服务器上传。三步彼此独立。</p>
 
     <div class="panel" style="margin-bottom: 16px">
       <el-form label-width="96px">
@@ -24,6 +23,11 @@
       </el-form>
 
       <div v-if="!projects.length" class="empty-hint">请先在「项目」页添加本地项目</div>
+      <p v-else-if="project" class="page-desc" style="margin: 0">
+        {{ project.localPath }}
+        <span v-if="project.buildCommand"> · 命令 {{ project.buildCommand }}</span>
+        <span v-else> · 打包命令自动识别</span>
+      </p>
     </div>
 
     <div class="flow-row">
@@ -37,35 +41,28 @@
 
       <section class="panel">
         <h3 style="margin: 0 0 12px">2. 本地打包</h3>
-        <el-form label-width="80px">
-          <el-form-item label="环境">
-            <el-select
-              v-model="envId"
-              placeholder="选择打包环境"
-              style="width: 100%"
-              :disabled="!project"
-            >
-              <el-option
-                v-for="e in project?.environments || []"
-                :key="e.id"
-                :label="e.name"
-                :value="e.id"
-              />
-            </el-select>
-          </el-form-item>
-        </el-form>
-        <el-button type="primary" :disabled="!selectedEnv" :loading="busy" @click="doBuild">
+        <p class="page-desc" style="margin-bottom: 16px">
+          一键打包；完成后会尽量自动填入产物目录。
+        </p>
+        <el-button type="primary" :disabled="!project" :loading="busy" @click="doBuild">
           开始打包
         </el-button>
-        <p v-if="lastOutputPath" class="page-desc" style="margin: 12px 0 0">
-          最近产物：{{ lastOutputPath }}
-        </p>
       </section>
     </div>
 
     <section class="panel" style="margin-top: 16px">
       <h3 style="margin: 0 0 12px">3. 上传到服务器</h3>
       <el-form label-width="96px">
+        <el-form-item label="本地产物">
+          <div class="toolbar" style="margin: 0; width: 100%">
+            <el-input
+              v-model="localArtifact"
+              placeholder="选择要上传的本地目录，如项目下的 dist"
+              :disabled="!project"
+            />
+            <el-button :disabled="!project" @click="pickArtifact">选择</el-button>
+          </div>
+        </el-form-item>
         <el-form-item label="服务器">
           <el-select
             v-model="serverId"
@@ -89,31 +86,34 @@
               placeholder="该项目在此服务器上的部署目录"
               @change="validatePath"
             />
-            <el-button :disabled="!serverId" @click="pickerVisible = true">浏览</el-button>
-            <el-button :disabled="!serverId || !remotePath" :loading="validating" @click="validatePath">
+            <el-button :disabled="!serverId" @click="remotePickerVisible = true">浏览</el-button>
+            <el-button
+              :disabled="!serverId || !remotePath"
+              :loading="validating"
+              @click="validatePath"
+            >
               校验
             </el-button>
           </div>
-          <div v-if="pathMessage" class="error-text" :style="{ color: pathInvalid ? 'var(--danger)' : '#059669' }">
+          <div
+            v-if="pathMessage"
+            class="error-text"
+            :style="{ color: pathInvalid ? 'var(--danger)' : '#059669' }"
+          >
             {{ pathMessage }}
           </div>
         </el-form-item>
       </el-form>
-      <el-button
-        type="primary"
-        :disabled="!canUpload"
-        :loading="busy"
-        @click="doUpload"
-      >
+      <el-button type="primary" :disabled="!canUpload" :loading="busy" @click="doUpload">
         上传产物
       </el-button>
     </section>
 
     <RemotePathPicker
-      v-model="pickerVisible"
+      v-model="remotePickerVisible"
       :server-id="serverId"
       :initial-path="remotePath || '/'"
-      @select="onPickedPath"
+      @select="onPickedRemotePath"
     />
   </div>
 </template>
@@ -131,31 +131,26 @@ const jobStore = useJobStore()
 const { projects, servers } = storeToRefs(appStore)
 
 const projectId = ref('')
-const envId = ref('')
 const serverId = ref('')
 const remotePath = ref('')
+const localArtifact = ref('')
 const pathInvalid = ref(false)
 const pathMessage = ref('')
 const validating = ref(false)
 const busy = ref(false)
-const lastOutputPath = ref('')
-const pickerVisible = ref(false)
+const remotePickerVisible = ref(false)
 
 const project = computed(() => projects.value.find((p) => p.id === projectId.value))
-const selectedEnv = computed(() =>
-  project.value?.environments.find((e) => e.id === envId.value)
-)
 
 const canUpload = computed(
   () =>
-    Boolean(project.value && serverId.value && remotePath.value && lastOutputPath.value) &&
+    Boolean(project.value && serverId.value && remotePath.value && localArtifact.value.trim()) &&
     !pathInvalid.value &&
     !busy.value
 )
 
 function onProjectChange() {
-  envId.value = project.value?.environments[0]?.id || ''
-  lastOutputPath.value = ''
+  localArtifact.value = ''
   syncPathFromProject()
 }
 
@@ -180,6 +175,11 @@ function onServerChange() {
   syncPathFromProject()
 }
 
+async function pickArtifact() {
+  const path = await window.api.selectDirectory()
+  if (path) localArtifact.value = path
+}
+
 async function validatePath() {
   if (!serverId.value) return
   if (!remotePath.value.trim()) {
@@ -200,7 +200,7 @@ async function validatePath() {
   }
 }
 
-async function onPickedPath(path: string) {
+async function onPickedRemotePath(path: string) {
   remotePath.value = path
   if (project.value && serverId.value) {
     const deployPaths = project.value.deployPaths.filter((d) => d.serverId !== serverId.value)
@@ -216,7 +216,7 @@ async function onPickedPath(path: string) {
 async function doPull() {
   if (!project.value) return
   busy.value = true
-  jobStore.clear()
+  jobStore.clear('all')
   try {
     const result = await window.api.gitPull(project.value.localPath)
     if (result.code === 0) ElMessage.success('代码已更新')
@@ -229,20 +229,21 @@ async function doPull() {
 }
 
 async function doBuild() {
-  if (!project.value || !selectedEnv.value) return
+  if (!project.value) return
   busy.value = true
-  jobStore.clear()
+  jobStore.clear('all')
   try {
     const result = await window.api.runBuild({
       localPath: project.value.localPath,
-      buildCommand: selectedEnv.value.buildCommand,
-      outputDir: selectedEnv.value.outputDir,
-      envFile: selectedEnv.value.envFile
+      buildCommand: project.value.buildCommand
     })
-    lastOutputPath.value = result.outputPath
-    ElMessage.success('打包完成')
+    if (result.outputPath) {
+      localArtifact.value = result.outputPath
+      ElMessage.success(`打包完成，已填入产物：${result.outputPath}`)
+    } else {
+      ElMessage.success('打包完成，请手动选择本地产物目录')
+    }
   } catch (err) {
-    lastOutputPath.value = ''
     ElMessage.error((err as Error).message || '打包失败')
   } finally {
     busy.value = false
@@ -250,18 +251,18 @@ async function doBuild() {
 }
 
 async function doUpload() {
-  if (!project.value || !serverId.value || !lastOutputPath.value) return
+  if (!project.value || !serverId.value || !localArtifact.value.trim()) return
   await validatePath()
   if (pathInvalid.value) {
     ElMessage.error(pathMessage.value || '远端路径无效')
     return
   }
   busy.value = true
-  jobStore.clear()
+  jobStore.clear('all')
   try {
     await window.api.sshUpload({
       serverId: serverId.value,
-      localDir: lastOutputPath.value,
+      localDir: localArtifact.value.trim(),
       remoteDir: remotePath.value.trim()
     })
     const cmd = project.value.postUploadCommand?.trim()

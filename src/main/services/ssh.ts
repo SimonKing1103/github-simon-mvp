@@ -1,5 +1,14 @@
 import { Client, type ConnectConfig, type SFTPWrapper } from 'ssh2'
-import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'fs'
+import { spawn } from 'child_process'
+import {
+  createReadStream,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync
+} from 'fs'
+import { tmpdir } from 'os'
 import { basename, join, posix } from 'path'
 import type { BrowserWindow } from 'electron'
 import { randomUUID } from 'crypto'
@@ -10,6 +19,10 @@ import type {
   ServerConfig,
   ServerSecret
 } from '../../shared/types'
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
 
 function emit(win: BrowserWindow | null, event: JobLogEvent): void {
   win?.webContents.send('job:log', event)
@@ -77,9 +90,34 @@ function withSftp<T>(
   })
 }
 
+function friendlySshError(err: unknown): Error {
+  const raw = err instanceof Error ? err.message : String(err)
+  const lower = raw.toLowerCase()
+  if (lower.includes('authentication') || lower.includes('all configured authentication')) {
+    return new Error('认证失败，请检查用户名、密码或私钥')
+  }
+  if (lower.includes('econnrefused') || lower.includes('connection refused')) {
+    return new Error('连接被拒绝，请确认主机地址、端口和 SSH 服务是否可用')
+  }
+  if (lower.includes('etimedout') || lower.includes('timed out') || lower.includes('timeout')) {
+    return new Error('连接超时，请检查网络或主机是否可达')
+  }
+  if (lower.includes('enotfound') || lower.includes('getaddrinfo')) {
+    return new Error('主机地址无法解析，请检查 IP 或域名')
+  }
+  if (lower.includes('ehostunreach') || lower.includes('network')) {
+    return new Error('网络不可达，请检查本机与目标主机的网络连通性')
+  }
+  return new Error(raw || '服务器连接失败')
+}
+
 export async function testConnection(server: ServerConfig, secret: ServerSecret): Promise<string> {
-  await withClient(server, secret, async () => undefined)
-  return '连接成功'
+  try {
+    await withClient(server, secret, async () => undefined)
+    return '连接成功'
+  } catch (err) {
+    throw friendlySshError(err)
+  }
 }
 
 export async function listRemoteDir(
@@ -154,22 +192,6 @@ export async function validateRemotePath(
   }
 }
 
-function mkdirp(sftp: SFTPWrapper, dir: string): Promise<void> {
-  const parts = dir.split('/').filter(Boolean)
-  let current = dir.startsWith('/') ? '/' : ''
-  return parts.reduce(async (prev, part) => {
-    await prev
-    current = current === '/' ? `/${part}` : current ? `${current}/${part}` : part
-    await new Promise<void>((resolve) => {
-      sftp.mkdir(current, (err) => {
-        // ignore exists
-        void err
-        resolve()
-      })
-    })
-  }, Promise.resolve())
-}
-
 function uploadFile(sftp: SFTPWrapper, local: string, remote: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const read = createReadStream(local)
@@ -181,27 +203,59 @@ function uploadFile(sftp: SFTPWrapper, local: string, remote: string): Promise<v
   })
 }
 
-async function uploadDirectory(
-  sftp: SFTPWrapper,
-  localDir: string,
-  remoteDir: string,
-  onProgress?: (msg: string) => void
-): Promise<void> {
-  await mkdirp(sftp, remoteDir)
-  const entries = readdirSync(localDir)
-  for (const name of entries) {
-    const localPath = join(localDir, name)
-    const remotePath = posix.join(remoteDir, name)
-    const st = statSync(localPath)
-    if (st.isDirectory()) {
-      await uploadDirectory(sftp, localPath, remotePath, onProgress)
-    } else {
-      onProgress?.(`上传 ${name}`)
-      await uploadFile(sftp, localPath, remotePath)
-    }
-  }
+function packLocalDir(localDir: string, archivePath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('tar', ['-czf', archivePath, '-C', localDir, '.'], {
+      stdio: ['ignore', 'ignore', 'pipe']
+    })
+    let stderr = ''
+    child.stderr?.on('data', (buf: Buffer) => {
+      stderr += buf.toString()
+    })
+    child.on('error', reject)
+    child.on('close', (code) => {
+      if (code === 0) resolve()
+      else reject(new Error(stderr.trim() || `本地打包失败，退出码 ${code}`))
+    })
+  })
 }
 
+function execRemoteCommand(
+  client: Client,
+  command: string
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    client.exec(command, (err, stream) => {
+      if (err) {
+        reject(err)
+        return
+      }
+      let stdout = ''
+      let stderr = ''
+      stream.on('data', (data: Buffer) => {
+        stdout += data.toString()
+      })
+      stream.stderr.on('data', (data: Buffer) => {
+        stderr += data.toString()
+      })
+      stream.on('close', (code: number) => {
+        resolve({ code: code ?? 1, stdout, stderr })
+      })
+    })
+  })
+}
+
+function backupStamp(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return (
+    `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}` +
+    `_${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
+  )
+}
+
+/**
+ * 快速部署：本地 tar → 单文件上传 → 远端旧目录改名为「原名_备份日期」→ 解压到原路径
+ */
 export async function uploadDir(
   win: BrowserWindow | null,
   server: ServerConfig,
@@ -210,31 +264,85 @@ export async function uploadDir(
   remoteDir: string
 ): Promise<{ jobId: string }> {
   const jobId = randomUUID()
+  const base = { jobId, category: 'upload' as const }
   if (!existsSync(localDir)) {
-    emit(win, { jobId, type: 'error', message: `本地产物不存在: ${localDir}` })
-    emit(win, { jobId, type: 'done', message: '失败', code: 1 })
+    emit(win, { ...base, type: 'error', message: `本地产物不存在: ${localDir}` })
+    emit(win, { ...base, type: 'done', message: '失败', code: 1 })
     throw new Error(`本地产物不存在: ${localDir}`)
   }
 
+  const stamp = backupStamp()
+  const remoteParent = posix.dirname(remoteDir) || '/'
+  const remoteBase = posix.basename(remoteDir)
+  const backupDir = posix.join(remoteParent, `${remoteBase}_${stamp}`)
+  const archiveName = `.deploy-${stamp}.tgz`
+  const localArchive = join(tmpdir(), `deploy-manager-${jobId}.tgz`)
+  // 包放在父目录，避免备份/重建目标目录时被带走
+  const remoteArchive = posix.join(remoteParent, archiveName)
+
   emit(win, {
-    jobId,
+    ...base,
     type: 'info',
     message: `开始上传 ${basename(localDir)} -> ${server.host}:${remoteDir}`
   })
 
   try {
-    await withSftp(server, secret, async (sftp) => {
-      await uploadDirectory(sftp, localDir, remoteDir, (msg) => {
-        emit(win, { jobId, type: 'stdout', message: msg })
+    emit(win, { ...base, type: 'info', message: '正在本地打包产物…' })
+    await packLocalDir(localDir, localArchive)
+    const sizeMb = (statSync(localArchive).size / (1024 * 1024)).toFixed(2)
+    emit(win, { ...base, type: 'info', message: `打包完成 ${sizeMb} MB，开始上传…` })
+
+    await withClient(server, secret, async (client) => {
+      await execRemoteCommand(client, `mkdir -p ${shellQuote(remoteParent)}`)
+
+      const sftp = await new Promise<SFTPWrapper>((resolve, reject) => {
+        client.sftp((err, next) => (err ? reject(err) : resolve(next)))
       })
+      await uploadFile(sftp, localArchive, remoteArchive)
+      emit(win, { ...base, type: 'info', message: '上传完成，正在备份旧目录并解压…' })
+
+      const remote = shellQuote(remoteDir)
+      const backup = shellQuote(backupDir)
+      const archive = shellQuote(remoteArchive)
+      // 若目标目录已存在则改名为 原名_YYYYMMDD_HHmmss，再新建并解压
+      const replaceCmd = [
+        `if [ -e ${remote} ]; then mv ${remote} ${backup}; fi`,
+        `mkdir -p ${remote}`,
+        `tar -xzf ${archive} -C ${remote}`,
+        `rm -f ${archive}`
+      ].join(' && ')
+
+      const result = await execRemoteCommand(client, replaceCmd)
+      if (result.code !== 0) {
+        throw new Error(result.stderr.trim() || result.stdout.trim() || '远端解压失败')
+      }
+
+      const check = await execRemoteCommand(
+        client,
+        `if [ -d ${backup} ]; then echo BACKED_UP; else echo NO_BACKUP; fi`
+      )
+      if (check.stdout.includes('BACKED_UP')) {
+        emit(win, {
+          ...base,
+          type: 'info',
+          message: `旧目录已备份为 ${backupDir}`
+        })
+      }
     })
-    emit(win, { jobId, type: 'info', message: '上传完成' })
-    emit(win, { jobId, type: 'done', message: '完成', code: 0 })
+
+    emit(win, { ...base, type: 'info', message: '部署完成' })
+    emit(win, { ...base, type: 'done', message: '完成', code: 0 })
     return { jobId }
   } catch (err) {
-    emit(win, { jobId, type: 'error', message: (err as Error).message })
-    emit(win, { jobId, type: 'done', message: '失败', code: 1 })
+    emit(win, { ...base, type: 'error', message: (err as Error).message })
+    emit(win, { ...base, type: 'done', message: '失败', code: 1 })
     throw err
+  } finally {
+    try {
+      if (existsSync(localArchive)) unlinkSync(localArchive)
+    } catch {
+      // ignore cleanup errors
+    }
   }
 }
 
@@ -245,32 +353,33 @@ export async function execRemote(
   command: string
 ): Promise<{ jobId: string; code: number }> {
   const jobId = randomUUID()
-  emit(win, { jobId, type: 'info', message: `远端执行: ${command}` })
+  const base = { jobId, category: 'exec' as const }
+  emit(win, { ...base, type: 'info', message: `远端执行: ${command}` })
 
   return withClient(server, secret, (client) => {
     return new Promise((resolve, reject) => {
       client.exec(command, (err, stream) => {
         if (err) {
-          emit(win, { jobId, type: 'error', message: err.message })
-          emit(win, { jobId, type: 'done', message: '失败', code: 1 })
+          emit(win, { ...base, type: 'error', message: err.message })
+          emit(win, { ...base, type: 'done', message: '失败', code: 1 })
           reject(err)
           return
         }
         stream.on('data', (data: Buffer) => {
-          emit(win, { jobId, type: 'stdout', message: data.toString() })
+          emit(win, { ...base, type: 'stdout', message: data.toString() })
         })
         stream.stderr.on('data', (data: Buffer) => {
-          emit(win, { jobId, type: 'stderr', message: data.toString() })
+          emit(win, { ...base, type: 'stderr', message: data.toString() })
         })
         stream.on('close', (code: number) => {
           const exit = code ?? 1
           emit(win, {
-            jobId,
+            ...base,
             type: exit === 0 ? 'info' : 'error',
             message: exit === 0 ? '远端命令完成' : `远端退出码 ${exit}`
           })
           emit(win, {
-            jobId,
+            ...base,
             type: 'done',
             message: exit === 0 ? '完成' : '失败',
             code: exit

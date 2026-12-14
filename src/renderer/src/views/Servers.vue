@@ -10,17 +10,18 @@
 
       <el-table :data="servers" empty-text="还没有服务器">
         <el-table-column prop="name" label="名称" min-width="120" />
-        <el-table-column label="地址" min-width="180">
+        <el-table-column label="地址" min-width="160">
           <template #default="{ row }">
-            {{ row.username }}@{{ row.host }}:{{ row.port }}
+            {{ row.host }}:{{ row.port }}
           </template>
         </el-table-column>
-        <el-table-column prop="authType" label="认证" width="110">
+        <el-table-column prop="username" label="用户名" width="100" />
+        <el-table-column prop="authType" label="认证" width="90">
           <template #default="{ row }">
             {{ row.authType === 'password' ? '密码' : '私钥' }}
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="240" fixed="right">
+        <el-table-column label="操作" width="220" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="test(row.id)">测试连接</el-button>
             <el-button link @click="openEdit(row)">编辑</el-button>
@@ -159,6 +160,18 @@ async function save() {
     ElMessage.warning('请填写名称、主机和用户名')
     return
   }
+  if (form.host.includes('@')) {
+    ElMessage.warning('主机请只填 IP 或域名，用户名请单独填写')
+    return
+  }
+  if (form.authType === 'password' && !editingId.value && !form.password) {
+    ElMessage.warning('请填写 SSH 密码')
+    return
+  }
+  if (form.authType === 'privateKey' && !form.privateKeyPath.trim()) {
+    ElMessage.warning('请填写私钥路径')
+    return
+  }
   saving.value = true
   try {
     const id = editingId.value ?? crypto.randomUUID()
@@ -172,7 +185,7 @@ async function save() {
       privateKeyPath:
         form.authType === 'privateKey' ? form.privateKeyPath.trim() : undefined
     }
-    const list = servers.value.slice()
+    const list = servers.value.map((s) => ({ ...s }))
     const idx = list.findIndex((s) => s.id === id)
     if (idx >= 0) list[idx] = next
     else list.push(next)
@@ -191,6 +204,8 @@ async function save() {
 
     ElMessage.success('已保存')
     visible.value = false
+  } catch (err) {
+    ElMessage.error((err as Error).message || '保存失败')
   } finally {
     saving.value = false
   }
@@ -210,12 +225,17 @@ async function remove(id: string) {
   ElMessage.success('已删除')
 }
 
+function shortError(err: unknown): string {
+  const raw = (err as Error)?.message || String(err) || '连接失败'
+  return raw.replace(/^Error invoking remote method '[^']+':\s*/i, '').replace(/^Error:\s*/i, '')
+}
+
 async function test(id: string) {
   try {
     const msg = await window.api.sshTest(id)
     ElMessage.success(msg)
   } catch (err) {
-    ElMessage.error((err as Error).message || '连接失败')
+    ElMessage.error(shortError(err))
   }
 }
 </script>
